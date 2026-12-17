@@ -2,8 +2,10 @@ FROM ubuntu:26.04 AS build
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential cmake pkg-config libssl-dev libwayland-dev wayland-protocols \
     libx264-dev libswscale-dev libavutil-dev
-ADD https://github.com/jihchi/tailremote.git#00a1a6320abdc8cb14f512ce3bafd41e5af92583 /src
+ADD https://github.com/LewisOrton/tailremote.git#1337acd67440b6a2463724e3be6c0294875066b2 /src
 WORKDIR /src
+COPY patches/ /patches/
+RUN set -e; for file in /patches/*.patch; do patch --batch --forward --fuzz=0 -p1 < "$file"; done
 RUN cmake -S linux -B /build -DTAILREMOTE_X264=ON -DCMAKE_BUILD_TYPE=Release && \
     cmake --build /build --target tailremote -j4
 

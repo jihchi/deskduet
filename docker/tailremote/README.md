@@ -4,6 +4,15 @@ The image adds TailRemote to DeskDuet 8.1.0 (Ubuntu 26.04, labwc). DeskDuet
 starts and supervises TailRemote as `ubuntu`. Keep the default `USER`. The
 image does not need a GPU, a Tailscale login inside Docker, or host networking.
 
+The Dockerfile fetches [upstream TailRemote](https://github.com/LewisOrton/tailremote/tree/1337acd67440b6a2463724e3be6c0294875066b2)
+and applies [three patches](patches/) in order: labwc display detection, CPU
+H.264 encoding with x264, and Docker networking with private token input.
+No TailRemote fork is required. The patches modify [AGPL-3.0 software](https://github.com/LewisOrton/tailremote/blob/1337acd67440b6a2463724e3be6c0294875066b2/LICENSE).
+
+To upgrade TailRemote, change the commit in `Dockerfile`, review the patches
+against that revision, then repeat the startup and browser tests below.
+Confirm that you can see the desktop, click a window and type in a terminal.
+
 From the repository root, build the image and test startup without publishing
 ports. The test removes its container when it finishes.
 

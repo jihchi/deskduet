@@ -1,0 +1,176 @@
+diff --git a/linux/src/capture/tr_capture_displays.c b/linux/src/capture/tr_capture_displays.c
+index a0cb0c0..7c873de 100644
+--- a/linux/src/capture/tr_capture_displays.c
++++ b/linux/src/capture/tr_capture_displays.c
+@@ -19,2 +19,4 @@ enum {
+ static int run_hyprctl(const char *const argv[], char **out_buf, size_t *out_len) {
++    const char *desktop = getenv("XDG_CURRENT_DESKTOP");
++    if (desktop && strcasestr(desktop, "labwc")) return -1;
+     int exit_code = -1;
+@@ -35,3 +37,3 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
+         free(json);
+-        return -1;
++        return tr_wayland_list_displays(out, max_out);
+     }
+diff --git a/linux/src/capture/tr_capture_internal.h b/linux/src/capture/tr_capture_internal.h
+index 235c081..e479546 100644
+--- a/linux/src/capture/tr_capture_internal.h
++++ b/linux/src/capture/tr_capture_internal.h
+@@ -41,2 +41,3 @@ typedef struct {
+     int               refresh_hz;
++    int32_t           x, y, width, height, scale;
+ } wl_output_entry_t;
+@@ -149,2 +150,3 @@ static inline bool is_headless_display_id(const char *display_id) {
+ 
++int tr_wayland_list_displays(tr_display_t *out, int max_out);
+ void tr_capture_wake_dpms(void);
+diff --git a/linux/src/capture/tr_capture_wayland.c b/linux/src/capture/tr_capture_wayland.c
+index b6b4c10..6f72d42 100644
+--- a/linux/src/capture/tr_capture_wayland.c
++++ b/linux/src/capture/tr_capture_wayland.c
+@@ -338,3 +338,6 @@ static void output_handle_geometry(void *data, struct wl_output *o, int32_t x, i
+                                    const char *make, const char *model, int32_t transform) {
+-    (void)data; (void)o; (void)x; (void)y; (void)pw; (void)ph;
++    wl_output_entry_t *entry = data;
++    entry->x = x;
++    entry->y = y;
++    (void)o; (void)pw; (void)ph;
+     (void)subpixel; (void)make; (void)model; (void)transform;
+@@ -343,5 +346,7 @@ static void output_handle_mode(void *data, struct wl_output *o, uint32_t flags,
+                                int32_t w, int32_t h, int32_t refresh) {
+-    (void)o; (void)w; (void)h;
++    (void)o;
+     wl_output_entry_t *entry = (wl_output_entry_t *)data;
+-    if ((flags & WL_OUTPUT_MODE_CURRENT) && refresh > 0) {
++    if (flags & WL_OUTPUT_MODE_CURRENT) {
++        entry->width = w;
++        entry->height = h;
+         entry->refresh_hz = (refresh + 500) / 1000;
+@@ -353,3 +358,4 @@ static void output_handle_done(void *data, struct wl_output *o) {
+ static void output_handle_scale(void *data, struct wl_output *o, int32_t factor) {
+-    (void)data; (void)o; (void)factor;
++    (void)o;
++    ((wl_output_entry_t *)data)->scale = factor;
+ }
+@@ -420,2 +426,31 @@ static const struct wl_registry_listener k_registry_listener = {
+ 
++/* Read existing outputs without creating or taking ownership of a monitor. */
++int tr_wayland_list_displays(tr_display_t *out, int max_out) {
++    tr_capture_t cap = {.drm_fd = -1};
++    for (int i = 0; i < TR_BUF_SLOTS; ++i) {
++        cap.bufs[i].fd = cap.dmabufs[i].fd = -1;
++    }
++    cap.dpy = wl_display_connect(NULL);
++    if (!cap.dpy) return -1;
++    int count = -1;
++    cap.registry = wl_display_get_registry(cap.dpy);
++    if (cap.registry && wl_registry_add_listener(cap.registry, &k_registry_listener, &cap) == 0 &&
++        wl_display_roundtrip(cap.dpy) >= 0 && wl_display_roundtrip(cap.dpy) >= 0) {
++        count = 0;
++        for (int i = 0; i < cap.output_count && count < max_out; ++i) {
++            const wl_output_entry_t *e = &cap.outputs[i];
++            if (!e->name[0] || e->width <= 0 || e->height <= 0) continue;
++            tr_display_t *d = &out[count];
++            *d = (tr_display_t){.x=e->x, .y=e->y, .width=e->width, .height=e->height,
++                                .scale=e->scale > 0 ? e->scale : 1, .refresh_hz=e->refresh_hz,
++                                .primary=count == 0};
++            snprintf(d->id, sizeof(d->id), "%s", e->name);
++            snprintf(d->name, sizeof(d->name), "%s", e->name);
++            ++count;
++        }
++    }
++    tr_capture_close_wayland(&cap);
++    return count;
++}
++
+ /* zwlr_screencopy_frame_v1 listener */
+diff --git a/linux/tests/test_labwc.c b/linux/tests/test_labwc.c
+new file mode 100644
+index 0000000..a4b551c
+--- /dev/null
++++ b/linux/tests/test_labwc.c
+@@ -0,0 +1,42 @@
++#include "tr_encoder.h"
++#include "tr_input.h"
++#include <stdatomic.h>
++#include <stdio.h>
++#include <unistd.h>
++
++static atomic_bool received;
++
++static void packet(const tr_encoded_pkt_t *pkt, void *unused) {
++    (void)unused;
++    if (pkt->is_keyframe && pkt->size > 4 && !pkt->data[0] && !pkt->data[1] &&
++        (pkt->data[2] == 1 || (!pkt->data[2] && pkt->data[3] == 1)))
++        atomic_store(&received, true);
++}
++
++static void frame(const tr_frame_t *f, void *encoder) {
++    tr_encoder_encode(encoder, f, true);
++}
++
++int main(void) {
++    tr_display_t output;
++    if (tr_capture_list_displays(&output, 1) != 1 || !output.primary ||
++        !output.id[0] || output.width <= 0 || output.height <= 0) {
++        fprintf(stderr, "No labwc output detected\n");
++        return 1;
++    }
++    printf("%s %dx%d\n", output.id, output.width, output.height);
++    tr_input_t *input = tr_input_create_for_display(output.id);
++    if (!input) return 2;
++    tr_input_mouse_move(input, .5, .5);
++    tr_input_destroy(input);
++    tr_encoder_cfg_t cfg = {.width=640, .height=360, .fps=30, .bitrate_bps=1000000};
++    tr_encoder_t *encoder = tr_encoder_create(&cfg, packet, NULL);
++    if (!encoder) return 3;
++    printf("encoder: %s\n", tr_encoder_backend_name(encoder));
++    tr_capture_t *capture = tr_capture_create(output.id, 30, frame, encoder);
++    if (!capture || tr_capture_start(capture) != 0) return 4;
++    for (int i = 0; i < 100 && !atomic_load(&received); ++i) usleep(50000);
++    tr_capture_destroy(capture);
++    tr_encoder_destroy(encoder);
++    return atomic_load(&received) ? 0 : 5;
++}
+diff --git a/linux/tests/test_labwc.sh b/linux/tests/test_labwc.sh
+new file mode 100644
+index 0000000..ac2155e
+--- /dev/null
++++ b/linux/tests/test_labwc.sh
+@@ -0,0 +1,18 @@
++#!/bin/sh
++# Run inside an isolated Linux container with labwc and no GPU.
++set -eu
++XDG_RUNTIME_DIR=$(mktemp -d)
++export XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP=labwc
++export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1
++unset HYPRLAND_INSTANCE_SIGNATURE
++unset WAYLAND_DISPLAY
++labwc -C "$XDG_RUNTIME_DIR" &
++pid=$!
++trap 'kill "$pid" 2>/dev/null || :; wait "$pid" || :; rm -rf "$XDG_RUNTIME_DIR"' EXIT
++export WAYLAND_DISPLAY=wayland-0
++for i in $(seq 1 100); do
++    [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] || break
++    sleep .05
++done
++[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]
++"$1"
+diff --git a/linux/CMakeLists.txt b/linux/CMakeLists.txt
+index 68c5ee1..a7e5744 100644
+--- a/linux/CMakeLists.txt
++++ b/linux/CMakeLists.txt
+@@ -332 +339,13 @@ if(BUILD_TESTING)
+ endif()
++
++option(TEST_LABWC "Run a headless labwc capture and H.264 integration test" OFF)
++if(BUILD_TESTING AND TEST_LABWC)
++  get_target_property(LABWC_SOURCES tailremote SOURCES)
++  list(REMOVE_ITEM LABWC_SOURCES src/main.c)
++  add_executable(test_labwc tests/test_labwc.c ${LABWC_SOURCES})
++  target_include_directories(test_labwc PRIVATE $<TARGET_PROPERTY:tailremote,INCLUDE_DIRECTORIES>)
++  target_compile_definitions(test_labwc PRIVATE $<TARGET_PROPERTY:tailremote,COMPILE_DEFINITIONS>)
++  target_link_libraries(test_labwc PRIVATE $<TARGET_PROPERTY:tailremote,LINK_LIBRARIES>)
++  add_test(NAME labwc COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_labwc.sh $<TARGET_FILE:test_labwc>)
++  set_tests_properties(labwc PROPERTIES TIMEOUT 15)
++endif()
